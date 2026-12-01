@@ -10,6 +10,7 @@ on:
     paths:
       - "live/addons/apps/sample-api/**"
       - ".github/workflows/build-sample-api.yml"
+  workflow_dispatch:
 
 permissions:
   contents: read

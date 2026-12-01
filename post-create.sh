@@ -86,7 +86,8 @@ aws ecr get-login-password --region "$REGION" | \
 
 # 2a. sample-api
 SAMPLE_TAG="$(tag_from_manifest sample-api "$SAMPLE_API_TAG_DEFAULT")"
-build_and_push "sample-api" "$SAMPLE_API_SRC" "$SAMPLE_TAG" || exit 1
+# sample-api is built, scanned and signed by CI (Kyverno rejects unsigned images).
+# build_and_push "sample-api" "$SAMPLE_API_SRC" "$SAMPLE_TAG" || exit 1
 
 # 2b. greeting-service (its own repo)
 GREETING_TAG="$(tag_from_manifest greeting-service "$GREETING_TAG_DEFAULT")"

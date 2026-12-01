@@ -148,4 +148,35 @@ echo
 echo "  URL: https://localhost:8080"
 
 echo
-echo "Done. Backstage + the RDS SSM tunnel are still started manually (see README, Phase 3)."
+BASTION_ID="$(cd "$REPO_ROOT/live/bastion" && terraform output -raw instance_id 2>/dev/null)" || BASTION_ID=""
+RDS_HOST="$(aws rds describe-db-instances --query 'DBInstances[0].Endpoint.Address' --output text 2>/dev/null)" || RDS_HOST=""
+if [ -z "$BASTION_ID" ]; then BASTION_ID="<bastion-instance-id>"; fi
+if [ -z "$RDS_HOST" ] || [ "$RDS_HOST" = "None" ]; then RDS_HOST="<rds-endpoint>"; fi
+
+cat <<EOF
+
+==> Done. Remaining steps
+
+  A. Start the SSM tunnel to RDS (leave this terminal open):
+       aws ssm start-session \\
+         --target "$BASTION_ID" \\
+         --document-name AWS-StartPortForwardingSessionToRemoteHost \\
+         --parameters "\$(jq -nc --arg h '$RDS_HOST' '{host:[\$h],portNumber:["5432"],localPortNumber:["5432"]}')"
+
+  B. In a NEW terminal (outside the Python venv), start Backstage:
+       cd ../forge-backstage
+       export POSTGRES_HOST=localhost POSTGRES_PORT=5432 POSTGRES_USER=backstage_admin POSTGRES_DB=backstage
+       export POSTGRES_PASSWORD=\$(aws secretsmanager get-secret-value --secret-id project-forge/backstage/db-credentials --query SecretString --output text | jq -r .password)
+       export GITHUB_TOKEN=<classic PAT: repo + workflow>
+       corepack enable && yarn start
+     sample-api and greeting-service are declared in app-config.yaml, so they
+     appear in the catalog automatically.
+
+  C. Verify:
+       kubectl get pods -A | grep -E "sample-api|greeting"
+       kubectl get imagevalidatingpolicies
+       kubectl -n argocd get applications
+     If sample-api pods are still stuck once CI has pushed the signed image:
+       for ns in dev staging prod; do kubectl -n \$ns rollout restart deploy sample-api; done
+
+EOF

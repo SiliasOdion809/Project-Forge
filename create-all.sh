@@ -200,11 +200,25 @@ fi
 
 if [ "$DRY_RUN" = false ]; then
   echo
-  log "Remaining manual steps (intentionally not automated):"
-  echo "  1. Build and push the sample-api and greeting-service images to their ECR repos:"
-  echo "     docker buildx build --platform linux/amd64 -t <acct>.dkr.ecr.$REGION.amazonaws.com/project-forge/<service>:<tag> --push ."
-  echo "  2. Start the SSM tunnel to RDS and run Backstage locally (see README, Phase 3)."
-  echo "  3. Re-register services in the Backstage catalog if they don't reappear."
+  log "Next steps (run in this order):"
+  CI_WF=build-sample-api.yml
+  cat <<EOF
+
+  1. Build + push the greeting-service image to ECR:
+       ./post-create.sh
+     (sample-api is NOT built here: CI builds, scans and signs it, because
+      Kyverno rejects unsigned sample-api images.)
+
+  2. Trigger CI to build, scan and sign sample-api (ECR is empty after a rebuild):
+       gh workflow run $CI_WF --ref main
+       gh run watch
+     This can run in parallel with step 1. sample-api pods will not start
+     until the signed image exists.
+
+  3. When post-create.sh finishes, it prints the exact SSM tunnel and
+     Backstage commands to run next.
+
+EOF
 fi
 
 echo

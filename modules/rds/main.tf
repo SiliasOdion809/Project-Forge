@@ -53,7 +53,7 @@ resource "aws_secretsmanager_secret_version" "db" {
 resource "aws_db_instance" "this" {
   identifier     = "${var.project_name}-backstage-db"
   engine         = "postgres"
-  engine_version = "16.4"
+  engine_version = "18.3"
   instance_class = var.instance_class
 
   allocated_storage = 20

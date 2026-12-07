@@ -13,3 +13,4 @@ override.tf.json
 *.tfplan
 .DS_Store__pycache__/
 *.pyc
+.DS_Store

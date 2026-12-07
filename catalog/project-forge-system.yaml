@@ -1,0 +1,7 @@
+apiVersion: backstage.io/v1alpha1
+kind: System
+metadata:
+  name: project-forge
+  description: Self-service internal developer platform on AWS
+spec:
+  owner: guests

@@ -9,6 +9,9 @@ spec:
   failurePolicy: Fail
   webhookConfiguration:
     timeoutSeconds: 15
+  evaluation:
+    background:
+      enabled: false
   autogen:
     podControllers:
       controllers: []

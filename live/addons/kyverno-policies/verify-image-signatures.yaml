@@ -28,9 +28,7 @@ spec:
         keyless:
           identities:
             - issuer: 'https://token.actions.githubusercontent.com'
-              subject: 'https://github.com/SiliasOdion809/Project-Forge/.github/workflows/build-sample-api.yml@refs/heads/main'
-            - issuer: 'https://token.actions.githubusercontent.com'
-              subjectRegExp: '^https://github\.com/SiliasOdion809/[a-z][a-z0-9-]*/\.github/workflows/build\.yml@refs/heads/main$'
+              subjectRegExp: '^https://github\.com/SiliasOdion809/(Project-Forge/\.github/workflows/build-sample-api\.yml|[a-z][a-z0-9-]*/\.github/workflows/build\.yml)@refs/heads/main$'
         ctlog:
           url: 'https://rekor.sigstore.dev'
   validations:

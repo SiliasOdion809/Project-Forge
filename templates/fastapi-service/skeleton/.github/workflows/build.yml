@@ -85,19 +85,17 @@ jobs:
         run: |
           set -euo pipefail
           REPO="project-forge/$SERVICE"
-          if ! out="$(aws ecr describe-repositories --repository-names "$REPO" 2>&1)"; then
-            if grep -q RepositoryNotFoundException <<<"$out"; then
-              echo "::error::ECR repository '$REPO' does not exist yet. Add a module block for it in Project-Forge live/ecr, run terraform apply, then re-run this workflow."
-            else
-              echo "$out"
-            fi
-            exit 1
-          fi
-          if aws ecr describe-images --repository-name "$REPO" --image-ids imageTag="$TAG" >/dev/null 2>&1; then
+          if out="$(aws ecr describe-images --repository-name "$REPO" --image-ids imageTag="$TAG" 2>&1)"; then
             echo "$REPO:$TAG already exists (tags are immutable) - skipping push."
-          else
+          elif grep -q RepositoryNotFoundException <<<"$out"; then
+            echo "::error::ECR repository '$REPO' does not exist yet. Add a module block for it in Project-Forge live/ecr, run terraform apply, then re-run this workflow."
+            exit 1
+          elif grep -q ImageNotFoundException <<<"$out"; then
             docker tag "$LOCAL_IMAGE" "$REGISTRY/$REPO:$TAG"
             docker push "$REGISTRY/$REPO:$TAG"
+          else
+            echo "$out"
+            exit 1
           fi
 
       - name: Install Cosign

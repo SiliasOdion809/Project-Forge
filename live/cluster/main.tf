@@ -5,4 +5,6 @@ module "eks" {
 
   public_subnet_ids  = data.terraform_remote_state.network.outputs.public_subnet_ids
   private_subnet_ids = data.terraform_remote_state.network.outputs.private_subnet_ids
+
+  node_desired_size = 3
 }

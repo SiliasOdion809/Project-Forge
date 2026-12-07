@@ -1,3 +1,4 @@
+{% raw %}
 name: build-scan-sign
 
 on:
@@ -125,4 +126,4 @@ jobs:
           else
             cosign sign --yes "$REF"
             echo "Signed $REF"
-          fi
+          fi{% endraw %}

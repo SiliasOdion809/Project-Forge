@@ -61,8 +61,6 @@ spec:
       input:
         url: ./skeleton
         targetPath: ./service
-        copyWithoutRender:
-         - .github/**
         values:
           serviceName: ${{ parameters.serviceName }}
           description: ${{ parameters.description }}

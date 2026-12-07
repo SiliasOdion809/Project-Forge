@@ -1,0 +1,128 @@
+name: build-scan-sign
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  AWS_REGION: us-east-1
+  LOCAL_IMAGE: service:ci
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read release metadata
+        id: meta
+        run: |
+          set -euo pipefail
+          service="$(sed -n 's/^service=//p' release.env)"
+          version="$(sed -n 's/^version=//p' release.env)"
+          [[ "$service" =~ ^[a-z][a-z0-9-]*$ ]] || { echo "::error::invalid service name in release.env"; exit 1; }
+          [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::version in release.env must look like v0.1.0"; exit 1; }
+          echo "service=$service" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Service: $service  Version: $version"
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build image (not pushed yet)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          push: false
+          tags: ${{ env.LOCAL_IMAGE }}
+
+      - name: Scan image (fail on fixable HIGH/CRITICAL)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.LOCAL_IMAGE }}
+          format: table
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+
+      - name: Generate SBOM (SPDX)
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ env.LOCAL_IMAGE }}
+          format: spdx-json
+          output-file: sbom.spdx.json
+          artifact-name: ${{ steps.meta.outputs.service }}-sbom-${{ steps.meta.outputs.version }}.spdx.json
+
+      - name: Configure AWS credentials (OIDC)
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          role-to-assume: arn:aws:iam::791316000644:role/project-forge-ci
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Log in to ECR
+        id: ecr
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
+
+      - name: Push to ECR (skip if the tag already exists)
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          SERVICE: ${{ steps.meta.outputs.service }}
+          TAG: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          REPO="project-forge/$SERVICE"
+          if ! out="$(aws ecr describe-repositories --repository-names "$REPO" 2>&1)"; then
+            if grep -q RepositoryNotFoundException <<<"$out"; then
+              echo "::error::ECR repository '$REPO' does not exist yet. Add a module block for it in Project-Forge live/ecr, run terraform apply, then re-run this workflow."
+            else
+              echo "$out"
+            fi
+            exit 1
+          fi
+          if aws ecr describe-images --repository-name "$REPO" --image-ids imageTag="$TAG" >/dev/null 2>&1; then
+            echo "$REPO:$TAG already exists (tags are immutable) - skipping push."
+          else
+            docker tag "$LOCAL_IMAGE" "$REGISTRY/$REPO:$TAG"
+            docker push "$REGISTRY/$REPO:$TAG"
+          fi
+
+      - name: Install Cosign
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.6
+
+      - name: Sign image with Cosign (keyless)
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          SERVICE: ${{ steps.meta.outputs.service }}
+          TAG: ${{ steps.meta.outputs.version }}
+          IDENTITY: ${{ github.server_url }}/${{ github.workflow_ref }}
+        run: |
+          set -euo pipefail
+          REPO="project-forge/$SERVICE"
+          DIGEST="$(aws ecr describe-images --repository-name "$REPO" --image-ids imageTag="$TAG" --query 'imageDetails[0].imageDigest' --output text)"
+          REF="$REGISTRY/$REPO@$DIGEST"
+          echo "Image: $REF"
+          if cosign verify "$REF" \
+              --certificate-identity "$IDENTITY" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com >/dev/null 2>&1; then
+            echo "Already signed by this workflow. Nothing to do."
+          else
+            cosign sign --yes "$REF"
+            echo "Signed $REF"
+          fi

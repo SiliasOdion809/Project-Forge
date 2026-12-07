@@ -11,4 +11,5 @@ override.tf.json
 *_override.tf.json
 .terraform.lock.hcl
 *.tfplan
-.DS_Store
+.DS_Store__pycache__/
+*.pyc

@@ -39,27 +39,33 @@ Most infrastructure portfolios stop at "I can deploy an app to Kubernetes." Forg
  
 ```
 Project-Forge/
-├── bootstrap/          # One-time: Terraform state backend (S3 + DynamoDB)
+├── bootstrap/                 # One-time: Terraform state backend (S3 + DynamoDB)
 ├── live/
-│   ├── network/         # Root module: VPC, subnets, NAT/IGW
-│   ├── cluster/          # Root module: EKS cluster + node group
-│   ├── ecr/               # Root module: ECR repositories (sample-api, greeting-service)
-│   ├── addons/            # ArgoCD, ingress, cert-manager, app-of-apps + ApplicationSets
-│   └── rds/               # (Phase 3) RDS Postgres for Backstage, reached via SSM bastion
-│   └── bastion/           # SSM-only bastion host for the RDS tunnel 
-|.   ──                          
+│   ├── network/               # Root module: VPC, subnets, NAT/IGW
+│   ├── cluster/               # Root module: EKS cluster + node group
+│   ├── kyverno-irsa/          # (Phase 4) IAM role (IRSA) so Kyverno admission can read ECR
+│   ├── ecr/                   # Root module: ECR repositories (sample-api, greeting-service)
+│   ├── github-oidc/           # (Phase 4) GitHub Actions OIDC provider + CI role for pushing to ECR
+│   ├── addons/                # ArgoCD, ingress, cert-manager, app-of-apps + ApplicationSets
+│   │   └── kyverno-policies/  # (Phase 4) Admission policies, incl. verify-image-signatures
+│   ├── rds/                   # (Phase 3) RDS Postgres for Backstage, reached via SSM bastion
+│   └── bastion/               # SSM-only bastion host for the RDS tunnel
 ├── modules/
-│   ├── vpc/              # Reusable VPC module
-│   ├── eks/               # Reusable EKS module
-│   ├── ecr/               # Reusable ECR module
-│   ├── rds/                # Reusable RDS module
-│   └── bastion/             # SSM-only bastion (no SSH, no public IP)
+│   ├── vpc/                   # Reusable VPC module
+│   ├── eks/                   # Reusable EKS module
+│   ├── ecr/                   # Reusable ECR module
+│   ├── rds/                   # Reusable RDS module
+│   └── bastion/               # SSM-only bastion (no SSH, no public IP)
 ├── templates/
-│   └── fastapi-service/    # (Phase 3) golden-path Backstage scaffolder template
-│       ├── skeleton/          # New service's own repo content (FastAPI app, Dockerfile, catalog-info.yaml)
-│       ├── gitops-skeleton/    # Kustomize manifests + ApplicationSet merged into this repo via PR
-│       └── template.yaml       # Backstage Template definition (parameters + steps)
-└── .github/workflows/     # CI/CD pipelines + golden-path PR auto-merge
+│   └── fastapi-service/       # (Phase 3) golden-path Backstage scaffolder template
+│       ├── skeleton/          # New service's own repo: FastAPI app, Dockerfile, release.env, signed build.yml, catalog-info.yaml
+│       ├── gitops-skeleton/   # Kustomize manifests + ApplicationSet merged into this repo via PR
+│       └── template.yaml      # Backstage Template definition (parameters + steps)
+├── catalog/                   # Backstage catalog entries
+├── .github/workflows/         # build-sample-api.yml (signed build) + golden-path PR auto-merge
+├── create-all.sh              # Rebuild the platform: Terraform layers, ArgoCD, root-app
+├── post-create.sh             # Trigger CI for sample-api + greeting-service, wait, restart pods
+└── destroy-all.sh             # Tear everything down
 ```
  
 *(Backstage itself lives in a separate repo, `forge-backstage`, since it's an app the platform runs rather than infrastructure Forge provisions — see Phase 3 below.)*
@@ -161,7 +167,7 @@ Git push → ArgoCD detects change → auto-sync → cluster reconciles
                       ▼                   ▼                   ▼
                  dev namespace     staging namespace      prod namespace
                  replicas: 1       replicas: 2            replicas: 3
-                 sample-api:v0.1.1 sample-api:v0.1.1     sample-api:v0.1.1
+                 sample-api:v0.1.2 sample-api:v0.1.2     sample-api:v0.1.2
 ```
  
 One image, one Git commit, three environments — that's the actual point of this pattern: promotion means bumping a tag in Git, not redeploying by hand.
@@ -200,6 +206,8 @@ kubectl apply --server-side -n argocd -f https://raw.githubusercontent.com/argop
 kubectl apply -f live/addons/argocd/root-app.yaml
 ```
  
+> **Superseded in Phase 4:** step 2 above (building and pushing the image by hand) is how Phase 2 worked. Kyverno now denies any `project-forge/*` image that was not signed by its repository's CI workflow, so a hand-pushed image will not run. Build and sign it with CI instead: `gh workflow run build-sample-api.yml --ref main` (see Phase 4).
+
 ---
  
 ## Phase 3: Self-Service Layer — Backstage, Golden Path, GitOps Automation
@@ -250,7 +258,7 @@ Developer opens Backstage → "Create" → fastapi-service template
                        ▼                  ▼                  ▼
                  dev namespace      staging namespace    prod namespace
                                           │
-                                 6. Still manual: build + push
+                                 6. CI: build, scan, sign, push
                                     the container image to ECR
                                     (ECR repo added via a second
                                     module block in live/ecr)
@@ -259,13 +267,13 @@ Developer opens Backstage → "Create" → fastapi-service template
                                  pods flip Healthy + Synced
 ```
  
-Steps 1–5 are genuinely zero-touch — a developer fills in one form and the repo, PR, merge, and ArgoCD registration all happen without anyone clicking "approve" or running `kubectl apply`. Step 6 (image build/push) is the one deliberately-manual step left in this phase; see tradeoffs below.
+Steps 1–5 are genuinely zero-touch — a developer fills in one form and the repo, PR, merge, and ArgoCD registration all happen without anyone clicking "approve" or running `kubectl apply`. Step 6 (image build/push) was deliberately manual when this phase shipped; Phase 4 automated it with CI (see tradeoffs below and Phase 4).
  
 ### Design decisions & tradeoffs
  
 - **GitOps PR + auto-merge, not a direct push to `main`.** Backstage's built-in scaffolder actions can't push straight to `main` of an existing repository — `publish:github:pull-request` only opens a pull request. Rather than leaving "merge the PR" as a manual step, a scoped GitHub Actions workflow auto-merges PRs that match the template's branch-naming convention. This keeps the onboarding flow genuinely self-service while still leaving a normal, auditable commit history on `main` — closer to how a real platform team would actually want this to behave than either "fully silent" (no record of what changed) or "a human has to click merge every time" (defeats the point of self-service).
 - **Backstage runs locally, not in-cluster, for now.** Containerizing Backstage and deploying it through the same ArgoCD pattern used for application services is a natural next step. It's deferred here deliberately, to keep this phase's scope focused on the self-service *workflow* (template → repo → GitOps PR → catalog) rather than Backstage's own deployment.
-- **Image build/push is still a manual step per new service.** The golden-path template doesn't yet wire up CI to build and push the container image automatically — a newly scaffolded service's pod sits in `ImagePullBackOff` until its ECR repository is created (via Terraform) and an image is built and pushed. The template's own generated `README.md` documents this explicitly so it's never a surprise. Wiring this into CI (so the golden path really is code-to-running-pods with zero manual steps) is the natural extension of this phase, and a good candidate to pull forward alongside Phase 4's security gating (image signing, SBOM, vulnerability scanning all need to hook into this same build step anyway).
+- **Image build/push was a manual step per new service.** The golden-path template doesn't yet wire up CI to build and push the container image automatically — a newly scaffolded service's pod sits in `ImagePullBackOff` until its ECR repository is created (via Terraform) and an image is built and pushed. The template's own generated `README.md` documents this explicitly so it's never a surprise. Wiring this into CI (so the golden path really is code-to-running-pods with zero manual steps) is the natural extension of this phase, and a good candidate to pull forward alongside Phase 4's security gating (image signing, SBOM, vulnerability scanning all need to hook into this same build step anyway). **Resolved in Phase 4:** the template now ships a `build.yml` workflow and a `release.env`, so a generated service builds, scans, signs and pushes its image whenever `build.yml` runs on `main`. The ECR repository module block in `live/ecr` is the only step still done by hand.
 ### Incidents & what they taught
  
 Two real failures surfaced while building this phase, both left documented in detail because they were genuinely instructive, not just "oops, typo":
@@ -319,14 +327,13 @@ yarn start
 #    ArgoCD then picks up the new ApplicationSet automatically — no
 #    manual kubectl or argocd CLI step required.
  
-# 5. One remaining manual step per new service: ECR repo + image push
-#    (see "Design decisions & tradeoffs" above — this is intentionally
-#    the one non-automated step in this phase)
+# 5. One manual step per new service: its ECR repository (Terraform).
+#    The image itself is built, scanned, signed and pushed by CI (Phase 4);
+#    Kyverno rejects an image that was pushed by hand.
 cd live/ecr   # add a new module block pointing at modules/ecr for the new service
 terraform apply
-docker buildx build --platform linux/amd64 \
-  -t <account-id>.dkr.ecr.us-east-1.amazonaws.com/project-forge/<service>:v0.1.0 \
-  --push .
+cd -
+gh workflow run build.yml -R <owner>/<service> --ref main   # first signed image
 ```
  
 ---

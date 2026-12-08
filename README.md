@@ -29,7 +29,7 @@ Most infrastructure portfolios stop at "I can deploy an app to Kubernetes." Forg
 - [x] **Phase 1 — Foundation**: VPC, EKS cluster, node group, IRSA-ready OIDC provider (see below)
 - [x] **Phase 2 — GitOps delivery**: ArgoCD (App-of-Apps pattern), ApplicationSets for dev→staging→prod promotion
 - [x] **Phase 3 — Self-service layer**: Backstage portal, golden-path service template, auto-populated service catalog
-- [ ] **Phase 4 — Security**: OPA/Kyverno admission policies, image signing (Cosign), SBOM generation (Syft), vulnerability gating (Trivy)
+- [x] **Phase 4 — Security**: Kyverno admission policies, signed supply chain (Trivy gate, SPDX SBOM, Cosign keyless signing) and signature verification at admission
 - [ ] **Phase 5 — Observability**: OpenTelemetry tracing, Prometheus/Grafana, Loki, SLOs with error-budget-based alerting
 - [ ] **Phase 6 — FinOps**: OpenCost/Kubecost, Karpenter for cost-aware autoscaling
 - [ ] **Phase 7 — Resilience capstone**: Chaos Mesh fault injection, documented incident response
@@ -331,6 +331,115 @@ docker buildx build --platform linux/amd64 \
  
 ---
  
+## Phase 4: Security — Signed Supply Chain & Admission Control
+
+Phases 1–3 let a developer go from a form to running pods. Phase 4 asks the harder question: *should those pods be allowed to run?* Every image in Forge is now built, vulnerability-scanned, SBOM'd and cryptographically signed by CI, and the cluster refuses to start any `project-forge/*` image that was not signed by its own repository's CI workflow. A hand-pushed image is rejected at admission — being present in the registry is not enough to be trusted.
+
+### What's provisioned
+
+| Component | Details |
+|---|---|
+| **Signed build pipeline** | `.github/workflows/build-sample-api.yml` for `sample-api`, and the golden-path template's `build.yml` for every generated service. On every push to `main`: build the image, Trivy scan, generate an SPDX SBOM, push to ECR, sign with Cosign. Releases are driven by a `release.env` file (`service=` / `version=`) |
+| **Vulnerability gate** | Trivy fails the build on fixable HIGH/CRITICAL findings. The scan runs *before* the push, so a failing image never reaches ECR and is never signed |
+| **Keyless signing** | Cosign keyless: GitHub's OIDC token proves which workflow ran, Sigstore issues a short-lived certificate, and the signature is recorded in the Rekor transparency log. No signing key to store or rotate. The signer identity is the workflow reference (`…/<repo>/.github/workflows/<file>@refs/heads/main`) |
+| **CI → AWS trust** | `live/github-oidc`: GitHub Actions OIDC provider plus the `project-forge-ci` role, with an `ecr-push` policy scoped to `project-forge/*` — no long-lived AWS keys in GitHub |
+| **Admission control** | Kyverno (ArgoCD-managed Helm chart) with policies in `live/addons/kyverno-policies/`: baseline policies (no `latest` tags, resource requirements, non-root containers) and `verify-image-signatures`, an `ImageValidatingPolicy` for every image under `project-forge/*` |
+| **Registry access for Kyverno** | `live/kyverno-irsa`: an IAM role bound by IRSA to the `kyverno-admission-controller` service account, so admission can resolve digests and fetch signatures from ECR |
+
+### Architecture
+
+```
+git push to main
+      │
+      ▼
+GitHub Actions  (build.yml / build-sample-api.yml)
+  build → Trivy gate → SBOM → push to ECR → Cosign sign (keyless)
+          fixable HIGH/CRITICAL                 │            │
+          fails the run                         ▼            ▼
+                                        immutable tag   signature in ECR
+                                                        + Rekor log entry
+
+ArgoCD syncs a manifest (tag bump)  →  Pod is created
+                                          │
+                                          ▼
+                              Kyverno admission (verify-image-signatures)
+                              1. resolve tag → digest (pod runs tag@sha256:…)
+                              2. verify the Cosign signature against the
+                                 allowed workflow identity
+                                          │
+                       ┌──────────────────┴──────────────────┐
+                       ▼                                     ▼
+          signed by <owner>/<repo>                 unsigned or wrong identity
+          build.yml on main → admitted             → denied at admission
+```
+
+### Proof it works
+
+With the policy in `Deny`, a signed image is admitted and an unsigned one is not. Restarting `greeting-service` (built and signed by CI as `v0.1.1`) rolled out normally. Applying a pod that runs the hand-pushed, unsigned `greeting-service:v0.1.0` was rejected:
+
+```
+admission webhook "ivpol.validate.kyverno.svc-fail-finegrained-verify-image-signatures"
+denied the request: Policy verify-image-signatures failed: Image must be signed by its
+repository CI workflow on main.; verification details: image
+"<account-id>.dkr.ecr.us-east-1.amazonaws.com/project-forge/greeting-service:v0.1.0@sha256:fcb155…",
+attestor "cosign": failed to verify cosign signatures: no signatures found
+```
+
+All running `sample-api`, `signed-demo` and `greeting-service` pods carry a pinned `tag@sha256:…` reference, which is how the admission controller resolved them.
+
+### Design decisions & tradeoffs
+
+- **Audit first, then Deny.** The policy ran in `Audit` while services were retrofitted, and flipped to `Deny` only once every running image was signed. That ordering paid off: audit mode is what exposed the one-identity limit below before it could block a single pod.
+- **Keyless, with the workflow as the identity.** There are no keys to leak or rotate. The tradeoff is that signing metadata (repository and workflow names) lands in the public Rekor log, which is fine for public repositories but worth knowing.
+- **One identity, one regexp.** Kyverno 1.20 accepts a single keyless identity per attestor. One `subjectRegExp` matches `sample-api`'s workflow *or* any `build.yml` in a lowercase-named repo under the account, on `refs/heads/main`. The tradeoff: trust is account-wide for `build.yml` on a protected `main`, not per service. Tightening it means per-service policies.
+- **Trust rests on `main` and branch protection.** Generated repositories get a protected `main`, so a signature from `main` implies the change went through the PR path. The CI role's AWS trust has the same shape: any repo of the account, on `main`, may push into `project-forge/*`.
+- **Gate on *fixable* HIGH/CRITICAL only.** Findings with no available fix can't be acted on and would only train people to bypass the gate. The gate itself is never lowered to get a build through.
+- **Digests, not tags.** `mutateDigest` and `verifyDigest` are on, and ECR tags are immutable, so what is verified is exactly what runs.
+- **Admission is the control; background scanning is off.** Only the admission controller has ECR credentials, so a background scan could never verify anything and only produced 401 noise. `evaluation.background` is disabled on this policy.
+- **`failurePolicy: Fail` with a single admission replica.** Fail-closed is the secure default, but an outage of the admission controller blocks Pod creation. Running more than one replica is the obvious next hardening step.
+- **Pods only.** The policy matches `pods` and the controller autogen rules are disabled, so every Pod is checked at creation, including those created by Deployments after a restart.
+- **The ECR repository per service is still a manual Terraform step** (a module block in `live/ecr`). Everything after it is automated.
+- **Releasing is two commits.** Bump `version=` in the service repo's `release.env` so CI builds, scans and signs the new tag; then bump the tag in the GitOps manifest. Doing it in the other order leaves pods in `ImagePullBackOff`.
+
+### Incidents & what they taught
+
+**1. Kyverno refused the two-identity policy.** Widening verification from `sample-api` to all of `project-forge/*` needed a second signer identity, so the policy listed two. Admission then failed every verification with `unsupported: multiple identities are not supported at this time`. Because the policy was still in `Audit`, nothing was blocked — it surfaced as `PolicyViolation` events on freshly created pods. The fix was one `subjectRegExp` that covers both workflows, and the lesson was to read the admission controller's own log rather than infer from policy reports.
+
+**2. Policy reports lied about admission.** Right after widening the policy, reports showed `error: 401 Unauthorized` for `sample-api` and `does not have a digest` for the other services. The 401s came from Kyverno's background scanner, which has no ECR credentials (only the admission controller has the IRSA role); the digest failures were old tag-only pods that predated the policy. Neither said anything about admission. Disabling background evaluation for this policy removed the noise, and fresh pods then showed what admission actually decided.
+
+**3. The template rendered the workflow it was supposed to ship.** Backstage's `fetch:template` renders `${{ … }}`, which is also GitHub Actions' expression syntax. The generated `build.yml` came out with empty values (`IDENTITY: /`, and Trivy failing with `could not parse reference: .`). `copyWithoutRender: [.github/**]` had no effect in this Backstage version. The fix was to wrap the whole workflow in `{% raw %}` … `{% endraw %}` on their own lines.
+
+**4. The raw tag's trailing newline.** Closing the workflow with `{% endraw %}` glued onto the last line (`fi{% endraw %}`) and stripping it with `sed '$d'` deleted real content, which broke the signing step with `unexpected end of file`. Since then every step's `run` script is extracted from the YAML and checked with `bash -n` before it's committed.
+
+**5. The cluster was full.** A new pod sat in `Pending` with `0/2 nodes are available: 2 Too many pods`. A `t3.medium` holds 17 pods, and two nodes were at 17 each. Raising `node_desired_size` to 3 fixed it; the lesson is that pod count per node, not CPU or memory, is the first limit a small EKS node group hits.
+
+**6. The CI role couldn't ask whether a repository exists.** The push step called `ecr:DescribeRepositories`, which the scoped `ecr-push` policy doesn't grant. Rather than widening the role, the step uses `aws ecr describe-images`, whose error codes distinguish a missing repository (`RepositoryNotFoundException`) from a missing tag (`ImageNotFoundException`) and print an actionable message for each.
+
+**7. Generated repositories have a protected `main`.** `publish:github` protects `main` (one review, enforced for admins), so a CI fix has to go through a pull request. For demo repos the review count is lowered temporarily, the PR is merged, and the count is restored straight away.
+
+**8. The Trivy gate stopped the retrofit of an older service.** `greeting-service` predated the signing pipeline. Its first CI run failed the scan: three HIGH Starlette advisories from a pinned old FastAPI, and four OS packages (OpenSSL, zstd) in the base image. It was fixed by moving to the template's current dependency pins and adding `apt-get upgrade` to the final image stage. The gate stayed exactly as it was.
+
+**9. A destroyed-and-rebuilt environment starts with an empty registry.** After tearing the platform down and recreating it, ECR was empty, and a hand-pushed image would now be rejected anyway. `post-create.sh` therefore triggers each service's CI workflow and waits for it, instead of building with Docker locally.
+
+### Reproducing this phase
+
+```bash
+# Rebuild the whole platform (Phases 1–4) from an empty account state
+./create-all.sh      # Terraform layers (network, cluster, kyverno-irsa, ecr, github-oidc, rds, bastion), ArgoCD, root-app
+./post-create.sh     # triggers CI for sample-api and greeting-service, waits for both, restarts pods
+
+# Release a new version of a service
+#   1. bump version= in the service repo's release.env   → CI builds, scans, signs and pushes the tag
+#   2. bump the tag in live/addons/apps/<service>/k8s/base/deployment.yaml   → ArgoCD rolls it out
+
+# Prove the gate is on
+kubectl get imagevalidatingpolicy verify-image-signatures -o jsonpath='{.spec.validationActions}'   # ["Deny"]
+```
+
+To add a new service: scaffold it from Backstage, add a module block for its ECR repository in `live/ecr` and apply it, then run its `build.yml` workflow once. To see the gate refuse something, push any image to a `project-forge/*` repository by hand and try to run it.
+
+---
+
 ## Author
  
 **Silias** — Cloud & DevOps Engineer

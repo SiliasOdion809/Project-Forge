@@ -3,15 +3,14 @@
 # post-create.sh — Finish bringing Project Forge up after create-all.sh
 #
 # Does the steps create-all.sh leaves manual:
-#   1. Log in to ECR
-#   2. Build + push sample-api and greeting-service images (linux/amd64)
+#   1. Trigger CI for sample-api and greeting-service (build, scan, sign, push)
+#   2. Wait for both runs (nothing is built or pushed from this machine)
 #   3. Restart the service deployments so pods re-pull immediately
 #   4. Wait for the ArgoCD Applications to be Healthy + Synced
 #   5. Print the ArgoCD admin password and the port-forward command
 #
 # Usage:
 #   ./post-create.sh
-#   GREETING_SRC=~/code/greeting-service ./post-create.sh   # use a local checkout
 #   ./post-create.sh --skip-wait                            # don't wait for ArgoCD health
 
 set -o pipefail
@@ -79,31 +78,30 @@ build_and_push() {
   docker buildx build --platform linux/amd64 -t "$image" --push "$src"
 }
 
-# 1. ECR login
-log "Logging in to ECR ($REGISTRY)"
-aws ecr get-login-password --region "$REGION" | \
-  docker login --username AWS --password-stdin "$REGISTRY" || { err "ECR login failed"; exit 1; }
+# 1. Build, scan, sign and push through CI. Kyverno denies project-forge
+#    images that CI did not sign, so nothing is built or pushed from here.
+command -v gh >/dev/null 2>&1 || { err "gh CLI is required to trigger CI"; exit 1; }
 
-# 2a. sample-api
-SAMPLE_TAG="$(tag_from_manifest sample-api "$SAMPLE_API_TAG_DEFAULT")"
-# sample-api is built, scanned and signed by CI (Kyverno rejects unsigned images).
-# build_and_push "sample-api" "$SAMPLE_API_SRC" "$SAMPLE_TAG" || exit 1
-
-# 2b. greeting-service (its own repo)
-GREETING_TAG="$(tag_from_manifest greeting-service "$GREETING_TAG_DEFAULT")"
-CLONED_DIR=""
-if [ -z "$GREETING_SRC" ]; then
-  CLONED_DIR="$(mktemp -d)"
-  GREETING_SRC="$CLONED_DIR/greeting-service"
-  log "Cloning $GITHUB_OWNER/greeting-service"
-  if command -v gh >/dev/null 2>&1; then
-    gh repo clone "$GITHUB_OWNER/greeting-service" "$GREETING_SRC" || { err "Clone failed"; exit 1; }
-  else
-    git clone "https://github.com/$GITHUB_OWNER/greeting-service.git" "$GREETING_SRC" || { err "Clone failed"; exit 1; }
+trigger_ci() {
+  local repo="$1" workflow="$2" before after i
+  before="$(gh run list -R "$repo" --workflow "$workflow" --limit 1 --json databaseId -q '.[0].databaseId' 2>/dev/null)"
+  log "Triggering $workflow in $repo"
+  gh workflow run "$workflow" -R "$repo" --ref main || { err "Could not trigger $workflow in $repo"; return 1; }
+  after="$before"
+  for i in $(seq 1 30); do
+    sleep 2
+    after="$(gh run list -R "$repo" --workflow "$workflow" --limit 1 --json databaseId -q '.[0].databaseId' 2>/dev/null)"
+    [ -n "$after" ] && [ "$after" != "$before" ] && break
+  done
+  if [ -z "$after" ] || [ "$after" = "$before" ]; then
+    err "No new $workflow run appeared in $repo"
+    return 1
   fi
-fi
-build_and_push "greeting-service" "$GREETING_SRC" "$GREETING_TAG" || exit 1
-[ -n "$CLONED_DIR" ] && rm -rf "$CLONED_DIR"
+  gh run watch "$after" -R "$repo" --exit-status || { err "$repo $workflow run $after failed"; return 1; }
+}
+
+trigger_ci "$GITHUB_OWNER/Project-Forge" build-sample-api.yml || exit 1
+trigger_ci "$GITHUB_OWNER/greeting-service" build.yml || exit 1
 
 # 3. Restart deployments so pods re-pull instead of waiting out ImagePullBackOff
 log "Restarting service deployments"
@@ -176,7 +174,7 @@ cat <<EOF
        kubectl get pods -A | grep -E "sample-api|greeting"
        kubectl get imagevalidatingpolicies
        kubectl -n argocd get applications
-     If sample-api pods are still stuck once CI has pushed the signed image:
-       for ns in dev staging prod; do kubectl -n \$ns rollout restart deploy sample-api; done
+     If pods are still stuck once CI has pushed the signed images:
+       for ns in dev staging prod; do kubectl -n \$ns rollout restart deploy/sample-api deploy/greeting-service; done
 
 EOF

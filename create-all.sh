@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# create-all.sh — Recreate all Project Forge infrastructure (Phases 1–3)
+# create-all.sh — Recreate all Project Forge infrastructure (Phases 1–4)
 #
 # Order matters: the network must exist before the cluster, the cluster
 # before anything that talks to it via kubectl, and ArgoCD's root-app last,
@@ -201,22 +201,17 @@ fi
 if [ "$DRY_RUN" = false ]; then
   echo
   log "Next steps (run in this order):"
-  CI_WF=build-sample-api.yml
   cat <<EOF
 
-  1. Build + push the greeting-service image to ECR:
-       ./post-create.sh
-     (sample-api is NOT built here: CI builds, scans and signs it, because
-      Kyverno rejects unsigned sample-api images.)
+  1. Run ./post-create.sh. It triggers CI for sample-api and greeting-service
+      (build, Trivy scan, SBOM, push, Cosign signing) and waits for both runs.
+      Nothing is built or pushed from this machine: Kyverno denies any
+      project-forge image that CI did not sign.
 
-  2. Trigger CI to build, scan and sign sample-api (ECR is empty after a rebuild):
-       gh workflow run $CI_WF --ref main
-       gh run watch
-     This can run in parallel with step 1. sample-api pods will not start
-     until the signed image exists.
+  2. When post-create.sh finishes, it prints the exact SSM tunnel and
+      Backstage commands to run next.
 
-  3. When post-create.sh finishes, it prints the exact SSM tunnel and
-     Backstage commands to run next.
+  A service scaffolded later needs an ECR module in live/ecr, then its own CI run.
 
 EOF
 fi

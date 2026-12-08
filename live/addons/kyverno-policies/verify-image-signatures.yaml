@@ -1,11 +1,11 @@
-# Audit while services are being retrofitted with the signed pipeline; flip to
-# [Deny] once the policy report shows no failures.
+# Deny any project-forge image that was not signed by its repository CI workflow on main.
+# Keep failurePolicy Fail: an unreachable admission controller blocks pod creation by design.
 apiVersion: policies.kyverno.io/v1
 kind: ImageValidatingPolicy
 metadata:
   name: verify-image-signatures
 spec:
-  validationActions: [Audit]
+  validationActions: [Deny]
   failurePolicy: Fail
   webhookConfiguration:
     timeoutSeconds: 15

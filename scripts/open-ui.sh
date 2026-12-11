@@ -39,7 +39,7 @@ forward() {
 }
 
 echo "Starting port-forwards..."
-forward Grafana      monitoring monitoring-grafana                        3000 80
+forward Grafana      monitoring monitoring-grafana                        3001 80
 forward Prometheus   monitoring monitoring-kube-prometheus-prometheus     9090 9090
 forward Alertmanager monitoring monitoring-kube-prometheus-alertmanager   9093 9093
 forward ArgoCD       argocd     argocd-server                             8080 443
@@ -50,7 +50,7 @@ ARGO_PW=$(secret argocd argocd-initial-admin-secret password)
 cat <<OUT
 
 =========================================================
- Grafana       http://localhost:3000
+ Grafana       http://localhost:3001
                user: admin   password: ${GRAFANA_PW:-(not found)}
                (Explore -> Loki for logs)
 

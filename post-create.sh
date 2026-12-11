@@ -178,4 +178,10 @@ cat <<EOF
      If pods are still stuck once CI has pushed the signed images:
        for ns in dev staging prod; do kubectl -n \$ns rollout restart deploy/sample-api deploy/greeting-service deploy/signed-demo; done
 
+  D. Open the platform UIs and see their logins (Grafana, Prometheus, Alertmanager, ArgoCD):
+      ./scripts/open-ui.sh
+    Grafana opens on http://localhost:3001 (Backstage uses 3000).
+    Backstage (step B) serves on http://localhost:3000, its API on http://localhost:7007
+    (Backstage defaults; check app-config.yaml if you changed them).
+
 EOF

@@ -40,6 +40,14 @@ spec:
           # trade-off as Prometheus. Revisit together with the EBS CSI driver.
           persistence:
             enabled: false
+          # persistence=false removes the data volume entirely in this chart version,
+          # leaving /var/loki on the read-only root filesystem. Give Loki scratch space.
+          extraVolumes:
+            - name: loki-data
+              emptyDir: {}
+          extraVolumeMounts:
+            - name: loki-data
+              mountPath: /var/loki
           resources:
             requests:
               cpu: 100m

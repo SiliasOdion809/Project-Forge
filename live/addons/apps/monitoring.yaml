@@ -1,0 +1,109 @@
+# Phase 5: metrics stack (Prometheus + Alertmanager + Grafana) via kube-prometheus-stack.
+# Deployed by root-app like every other add-on. Runs in its own "monitoring"
+# namespace, which the dev/staging/prod baseline policies do not cover.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: monitoring
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+  source:
+    repoURL: https://prometheus-community.github.io/helm-charts
+    chart: kube-prometheus-stack
+    targetRevision: 96.2.0   # pinned: upgrades are a reviewed change, never a surprise
+    helm:
+      valuesObject:
+        # EKS runs the control plane for us: etcd, scheduler, controller-manager
+        # and kube-proxy metrics are not reachable, so scraping them only
+        # produces permanently-firing "target down" alerts.
+        kubeEtcd:
+          enabled: false
+        kubeScheduler:
+          enabled: false
+        kubeControllerManager:
+          enabled: false
+        kubeProxy:
+          enabled: false
+
+        prometheus:
+          prometheusSpec:
+            # Pick up ServiceMonitors/PodMonitors/PrometheusRules from ANY namespace,
+            # not only those labelled with this Helm release. Needed for SLO rules later.
+            serviceMonitorSelectorNilUsesHelmValues: false
+            podMonitorSelectorNilUsesHelmValues: false
+            ruleSelectorNilUsesHelmValues: false
+            probeSelectorNilUsesHelmValues: false
+            retention: 3d
+            # No PVC yet: data lives on the pod's disk and is lost on restart.
+            # Acceptable for a platform that is rebuilt from code; revisit with EBS CSI.
+            resources:
+              requests:
+                cpu: 200m
+                memory: 512Mi
+              limits:
+                memory: 1Gi
+
+        alertmanager:
+          alertmanagerSpec:
+            resources:
+              requests:
+                cpu: 25m
+                memory: 64Mi
+              limits:
+                memory: 128Mi
+
+        prometheusOperator:
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 128Mi
+
+        grafana:
+          # ClusterIP only: reach it with kubectl port-forward, never a public endpoint.
+          service:
+            type: ClusterIP
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 256Mi
+          sidecar:
+            resources:
+              requests:
+                cpu: 10m
+                memory: 64Mi
+              limits:
+                memory: 128Mi
+
+        kube-state-metrics:
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+            limits:
+              memory: 128Mi
+
+        prometheus-node-exporter:
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              memory: 64Mi
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: monitoring
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      # The chart's CRDs are too large for client-side apply (annotation size limit).
+      - ServerSideApply=true

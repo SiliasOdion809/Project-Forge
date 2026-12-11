@@ -1,0 +1,76 @@
+# Phase 5: log storage (Loki), single copy, filesystem storage, in the monitoring namespace.
+# Logs are shipped in by Grafana Alloy (alloy.yaml) and read through the Loki
+# datasource that monitoring.yaml adds to Grafana.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: loki
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+  source:
+    repoURL: https://grafana.github.io/helm-charts
+    chart: loki
+    targetRevision: 7.7.0   # pinned (Loki 3.6.20)
+    helm:
+      valuesObject:
+        # One pod instead of the default 3-way read/write/backend split.
+        deploymentMode: SingleBinary
+        loki:
+          # Single tenant: no X-Scope-OrgID header needed by Grafana or Alloy.
+          auth_enabled: false
+          commonConfig:
+            replication_factor: 1
+          storage:
+            type: filesystem
+          schemaConfig:
+            configs:
+              - from: "2024-04-01"
+                store: tsdb
+                object_store: filesystem
+                schema: v13
+                index:
+                  prefix: loki_index_
+                  period: 24h
+        singleBinary:
+          replicas: 1
+          # No PVC: logs live on the pod's disk and are lost on restart, same
+          # trade-off as Prometheus. Revisit together with the EBS CSI driver.
+          persistence:
+            enabled: false
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 768Mi
+        # Zero out the scalable-mode components the chart still defines.
+        write:
+          replicas: 0
+        read:
+          replicas: 0
+        backend:
+          replicas: 0
+        # Not needed for a single small instance; each would add pods and memory.
+        gateway:
+          enabled: false
+        chunksCache:
+          enabled: false
+        resultsCache:
+          enabled: false
+        lokiCanary:
+          enabled: false
+        test:
+          enabled: false
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: monitoring
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      - ServerSideApply=true

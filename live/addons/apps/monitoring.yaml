@@ -64,6 +64,11 @@ spec:
               memory: 128Mi
 
         grafana:
+          additionalDataSources:
+            - name: Loki
+              type: loki
+              access: proxy
+              url: http://loki.monitoring.svc.cluster.local:3100
           # ClusterIP only: reach it with kubectl port-forward, never a public endpoint.
           service:
             type: ClusterIP

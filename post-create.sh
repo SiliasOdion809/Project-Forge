@@ -3,8 +3,8 @@
 # post-create.sh — Finish bringing Project Forge up after create-all.sh
 #
 # Does the steps create-all.sh leaves manual:
-#   1. Trigger CI for sample-api and greeting-service (build, scan, sign, push)
-#   2. Wait for both runs (nothing is built or pushed from this machine)
+#   1. Trigger CI for sample-api, greeting-service and signed-demo (build, scan, sign, push)
+#   2. Wait for all three runs (nothing is built or pushed from this machine)
 #   3. Restart the service deployments so pods re-pull immediately
 #   4. Wait for the ArgoCD Applications to be Healthy + Synced
 #   5. Print the ArgoCD admin password and the port-forward command
@@ -102,10 +102,11 @@ trigger_ci() {
 
 trigger_ci "$GITHUB_OWNER/Project-Forge" build-sample-api.yml || exit 1
 trigger_ci "$GITHUB_OWNER/greeting-service" build.yml || exit 1
+trigger_ci "$GITHUB_OWNER/signed-demo" build.yml || exit 1
 
 # 3. Restart deployments so pods re-pull instead of waiting out ImagePullBackOff
 log "Restarting service deployments"
-for svc in sample-api greeting-service; do
+for svc in sample-api greeting-service signed-demo; do
   for env in dev staging prod; do
     kubectl rollout restart "deployment/$svc" -n "$env" 2>/dev/null \
       && echo "  restarted $svc in $env" \
@@ -119,7 +120,7 @@ if [ "$SKIP_WAIT" = false ]; then
   ALL_GOOD=false
   for i in $(seq 1 60); do
     kubectl get applications -n argocd --no-headers 2>/dev/null \
-      | grep -E "sample-api|greeting-service" > /tmp/forge-apps.txt
+      | grep -E "sample-api|greeting-service|signed-demo" > /tmp/forge-apps.txt
     TOTAL="$(wc -l < /tmp/forge-apps.txt | tr -d ' ')"
     GOOD="$(grep -c "Synced.*Healthy" /tmp/forge-apps.txt)"
     echo "  $GOOD/$TOTAL healthy+synced"
@@ -131,7 +132,7 @@ if [ "$SKIP_WAIT" = false ]; then
   done
   kubectl get applications -n argocd
   if [ "$ALL_GOOD" = false ]; then
-    warn "Not everything is healthy yet — check: kubectl get pods -A | grep -E 'sample-api|greeting-service'"
+    warn "Not everything is healthy yet — check: kubectl get pods -A | grep -E 'sample-api|greeting-service|signed-demo'"
   fi
 fi
 
@@ -171,10 +172,10 @@ cat <<EOF
      appear in the catalog automatically.
 
   C. Verify:
-       kubectl get pods -A | grep -E "sample-api|greeting"
+       kubectl get pods -A | grep -E "sample-api|greeting|signed-demo"
        kubectl get imagevalidatingpolicies
        kubectl -n argocd get applications
      If pods are still stuck once CI has pushed the signed images:
-       for ns in dev staging prod; do kubectl -n \$ns rollout restart deploy/sample-api deploy/greeting-service; done
+       for ns in dev staging prod; do kubectl -n \$ns rollout restart deploy/sample-api deploy/greeting-service deploy/signed-demo; done
 
 EOF

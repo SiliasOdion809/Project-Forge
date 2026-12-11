@@ -64,7 +64,7 @@ Project-Forge/
 ├── catalog/                   # Backstage catalog entries
 ├── .github/workflows/         # build-sample-api.yml (signed build) + golden-path PR auto-merge
 ├── create-all.sh              # Rebuild the platform: Terraform layers, ArgoCD, root-app
-├── post-create.sh             # Trigger CI for sample-api + greeting-service, wait, restart pods
+├── post-create.sh             # Trigger CI for sample-api, greeting-service + signed-demo, wait, restart pods
 └── destroy-all.sh             # Tear everything down
 ```
  
@@ -433,7 +433,7 @@ All running `sample-api`, `signed-demo` and `greeting-service` pods carry a pinn
 ```bash
 # Rebuild the whole platform (Phases 1–4) from an empty account state
 ./create-all.sh      # Terraform layers (network, cluster, kyverno-irsa, ecr, github-oidc, rds, bastion), ArgoCD, root-app
-./post-create.sh     # triggers CI for sample-api and greeting-service, waits for both, restarts pods
+./post-create.sh     # triggers CI for sample-api, greeting-service and signed-demo, waits for all three, restarts pods
 
 # Release a new version of a service
 #   1. bump version= in the service repo's release.env   → CI builds, scans, signs and pushes the tag

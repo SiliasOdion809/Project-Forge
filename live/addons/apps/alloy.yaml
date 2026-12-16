@@ -12,7 +12,7 @@ spec:
   source:
     repoURL: https://grafana.github.io/helm-charts
     chart: alloy
-    targetRevision: 1.16.1   # pinned (Alloy v1.22.1)
+    targetRevision: 1.16.1   # pinned chart version
     helm:
       valuesObject:
         controller:

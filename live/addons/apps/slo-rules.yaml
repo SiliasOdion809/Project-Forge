@@ -1,0 +1,31 @@
+# Phase 5: SLO recording rules and burn-rate alerts (PrometheusRule objects).
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: slo-rules
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/SiliasOdion809/Project-Forge.git
+    targetRevision: main
+    path: live/addons/slo-rules
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: monitoring
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      # The PrometheusRule CRD comes from the monitoring app; don't fail if it isn't there yet.
+      - SkipDryRunOnMissingResource=true
+    retry:
+      limit: 5
+      backoff:
+        duration: 30s
+        factor: 2
+        maxDuration: 5m

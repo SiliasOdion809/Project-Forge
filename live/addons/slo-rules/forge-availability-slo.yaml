@@ -1,0 +1,65 @@
+# Phase 5: availability SLO for the golden-path services (dev, staging, prod).
+# SLI : a deployment is "healthy" when every desired replica is available.
+# SLO : 99% healthy => error budget 1% (0.01).
+# Alerts use multi-window burn rates: fast burn 14.4x (1h and 5m), slow burn 6x (6h and 30m).
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: forge-availability-slo
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/part-of: project-forge
+spec:
+  groups:
+    - name: forge-slo-sli
+      interval: 30s
+      rules:
+        # 1 when available replicas >= desired replicas, else 0. Output labels: namespace, deployment.
+        - record: forge:deployment_healthy
+          expr: |
+            kube_deployment_status_replicas_available{namespace=~"dev|staging|prod"}
+              >= bool on (namespace, deployment)
+            kube_deployment_spec_replicas{namespace=~"dev|staging|prod"}
+        # Share of time unhealthy over each window.
+        - record: forge:deployment_unavailable:ratio_5m
+          expr: 1 - avg_over_time(forge:deployment_healthy[5m])
+        - record: forge:deployment_unavailable:ratio_30m
+          expr: 1 - avg_over_time(forge:deployment_healthy[30m])
+        - record: forge:deployment_unavailable:ratio_1h
+          expr: 1 - avg_over_time(forge:deployment_healthy[1h])
+        - record: forge:deployment_unavailable:ratio_6h
+          expr: 1 - avg_over_time(forge:deployment_healthy[6h])
+        # How much data each window really holds (30s interval = 120 samples/hour).
+        - record: forge:deployment_healthy:samples_1h
+          expr: count_over_time(forge:deployment_healthy[1h])
+        - record: forge:deployment_healthy:samples_6h
+          expr: count_over_time(forge:deployment_healthy[6h])
+
+    - name: forge-slo-alerts
+      rules:
+        - alert: ForgeAvailabilityFastBurn
+          expr: |
+            forge:deployment_unavailable:ratio_1h > (14.4 * 0.01)
+            and on (namespace, deployment)
+            forge:deployment_unavailable:ratio_5m > (14.4 * 0.01)
+            and on (namespace, deployment)
+            forge:deployment_healthy:samples_1h >= 100
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "{{ $labels.deployment }} in {{ $labels.namespace }} is burning its availability error budget fast"
+            description: "Unavailable {{ $value | humanizePercentage }} of the last hour against a 1% budget (99% SLO). At this rate the monthly budget is gone in about 2 days."
+        - alert: ForgeAvailabilitySlowBurn
+          expr: |
+            forge:deployment_unavailable:ratio_6h > (6 * 0.01)
+            and on (namespace, deployment)
+            forge:deployment_unavailable:ratio_30m > (6 * 0.01)
+            and on (namespace, deployment)
+            forge:deployment_healthy:samples_6h >= 600
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.deployment }} in {{ $labels.namespace }} is steadily eating its availability error budget"
+            description: "Unavailable {{ $value | humanizePercentage }} of the last 6 hours against a 1% budget (99% SLO)."

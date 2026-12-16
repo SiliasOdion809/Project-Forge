@@ -30,7 +30,7 @@ Most infrastructure portfolios stop at "I can deploy an app to Kubernetes." Forg
 - [x] **Phase 2 — GitOps delivery**: ArgoCD (App-of-Apps pattern), ApplicationSets for dev→staging→prod promotion
 - [x] **Phase 3 — Self-service layer**: Backstage portal, golden-path service template, auto-populated service catalog
 - [x] **Phase 4 — Security**: Kyverno admission policies, signed supply chain (Trivy gate, SPDX SBOM, Cosign keyless signing) and signature verification at admission
-- [ ] **Phase 5 — Observability**: OpenTelemetry tracing, Prometheus/Grafana, Loki, SLOs with error-budget-based alerting
+- [ ] **Phase 5 — Observability** *(in progress)*: Prometheus/Grafana, Loki + Alloy and SLOs with burn-rate alerting are built; OpenTelemetry collector and tracing are not built yet
 - [ ] **Phase 6 — FinOps**: OpenCost/Kubecost, Karpenter for cost-aware autoscaling
 - [ ] **Phase 7 — Resilience capstone**: Chaos Mesh fault injection, documented incident response
 ---
@@ -446,6 +446,94 @@ kubectl get imagevalidatingpolicy verify-image-signatures -o jsonpath='{.spec.va
 To add a new service: scaffold it from Backstage, add a module block for its ECR repository in `live/ecr` and apply it, then run its `build.yml` workflow once. To see the gate refuse something, push any image to a `project-forge/*` repository by hand and try to run it.
 
 ---
+
+## Phase 5: Observability — Metrics, Logs & SLOs
+
+> **Status:** metrics, logs and availability SLOs are built and verified. OpenTelemetry tracing is **not built yet** (see [What is not built](#what-is-not-built-yet)).
+
+Phase 5 gives the platform eyes. Everything runs **in the cluster** and is deployed by ArgoCD like every other add-on: three new Applications and one rules folder under `live/addons/`, discovered automatically by `root-app`.
+
+### What's provisioned
+
+| Piece | Source | Purpose |
+|---|---|---|
+| Capacity | `live/cluster/main.tf` | Node group raised to `desired 4 / max 5` (a `t3.medium` holds 17 pods) |
+| `monitoring` | `kube-prometheus-stack` chart 96.2.0 | Prometheus, Alertmanager, Grafana, kube-state-metrics, node-exporter |
+| `loki` | `loki` chart 7.7.0 | Log storage: single binary, filesystem storage |
+| `alloy` | `alloy` chart 1.16.1 | Log shipper: one pod per node |
+| `slo-rules` | `live/addons/slo-rules/` | Availability SLO recording rules and burn-rate alerts |
+| `scripts/open-ui.sh` | repo | Port-forwards Grafana, Prometheus, Alertmanager and ArgoCD and prints their logins |
+| `scripts/test-slo-rules.sh` | repo | Unit-tests the SLO alerts with `promtool` |
+
+All chart versions are pinned. Upgrading is a reviewed change in Git, never a surprise on sync.
+
+### Architecture
+
+```
+ pods in every namespace
+   │  stdout/stderr                        kube-state-metrics · node-exporter · kubelet
+   ▼                                                      │ metrics
+ Alloy (DaemonSet, one per node)                          ▼
+   tails only the pods on its own node          Prometheus ── rules ──► Alertmanager
+   labels: namespace, pod, container, app            │     (SLO recording rules,    (no receiver yet)
+   │ push                                            │      burn-rate alerts)
+   ▼                                                 │
+ Loki ──────────────► Grafana ◄──────────────────────┘
+                      (dashboards + Explore, Loki is a provisioned datasource)
+```
+
+### Proof it works
+
+- `forge:deployment_healthy` returns **9 series** (3 services × dev/staging/prod) and the worst 5-minute unavailability is `0`.
+- Prometheus lists `ForgeAvailabilityFastBurn` and `ForgeAvailabilitySlowBurn`, both inactive on a healthy cluster.
+- Loki's label API returns logs for `argocd`, `dev`, `kube-system`, `kyverno`, `monitoring`, `prod` and `staging`.
+- `./scripts/test-slo-rules.sh` passes three `promtool` unit tests (below).
+
+### SLO design
+
+The services expose no application metrics yet, so the SLO is an **availability** SLO built from Kubernetes' own data.
+
+- **SLI:** every 30 seconds a Deployment is *healthy* (1) when available replicas ≥ desired replicas, otherwise 0.
+- **SLO:** 99% healthy, so the error budget is 1%.
+- **Alerts** use multi-window burn rates, so a short blip does not page:
+
+| Alert | Fires when | Severity |
+|---|---|---|
+| `ForgeAvailabilityFastBurn` | burn rate > 14.4× over both 1h and 5m | critical |
+| `ForgeAvailabilitySlowBurn` | burn rate > 6× over both 6h and 30m | warning |
+
+- **Data guard:** each alert also requires enough samples in its long window (about 50 minutes for fast burn, 5 hours for slow burn). Prometheus here has no persistent storage, so every rebuild starts empty, and pods are legitimately unavailable while they start. Without the guard every rebuild would alert.
+- **Tests** (`live/addons/slo-rules/tests/`, run by `scripts/test-slo-rules.sh`): a real outage fires fast burn and does *not* yet fire slow burn; a service that is down only at cold start fires nothing; a seven-hour outage fires slow burn.
+
+### Design decisions & tradeoffs
+
+- **In-cluster, ArgoCD-managed** instead of a managed AWS service: cheaper and everything is reproducible from Git, at the cost of operating it ourselves and needing a fourth node.
+- **No persistent storage.** Prometheus keeps 3 days in the pod's disk and Loki writes to an `emptyDir`; both are lost when the pod restarts or the cluster is rebuilt. That fits a platform rebuilt from code. A real deployment needs the EBS CSI driver and PVCs.
+- **EKS control-plane scrapes are disabled** (etcd, scheduler, controller-manager, kube-proxy). AWS runs those and they are unreachable, so scraping them would only create permanent false alerts.
+- **Kyverno interaction needed no exceptions.** The three baseline policies are scoped to `dev`, `staging` and `prod`, and the signature policy only matches images from this project's ECR registry. The `monitoring` namespace and its third-party images fall outside both, and every component still sets resource requests and a memory limit. Those third-party images are pinned by chart version, not signed by this project.
+- **Alloy reads logs through the Kubernetes API**, filtered to its own node, so no host paths are mounted and no line is stored four times.
+- **Grafana is `ClusterIP` only**, reached through `kubectl port-forward`. It still uses the chart's default admin password, which is acceptable only because it is never exposed.
+- **Availability SLO first.** Request-based SLOs (success rate, latency) need instrumented services.
+
+### Incidents & what they taught
+
+- **Grafana was OOMKilled.** At a 256Mi memory limit the Grafana container died while loading dashboards (`Reason: OOMKilled`, exit code 137, four restarts in 29 minutes) and the port-forward kept dropping with `lost connection to pod`. Raising the limit to 512Mi fixed it. *Lesson: a flapping port-forward can be a crashing container; check the pod's last state before blaming the network.*
+- **Loki crash-looped on a read-only filesystem.** With `singleBinary.persistence.enabled: false`, chart 7.7.0 mounts no data volume at all, so Loki failed with `mkdir /var/loki: read-only file system`. Adding an `emptyDir` through `extraVolumes` fixed it. *Lesson: read the pod's actual volumes, not the values file's intent.*
+- **The Prometheus image has no shell.** It lacks `mkdir`, so running `promtool` through `kubectl exec` failed. The test script now runs `promtool` in a short-lived pod from the same image. *Lesson: minimal images are good for security and bad for debugging; plan the tooling around them.*
+
+### What is not built yet
+
+- **OpenTelemetry collector and tracing:** no service emits OTLP yet, so a collector would receive nothing.
+- **Request-based SLOs:** they need instrumented services.
+- **Alert delivery:** Alertmanager has no receiver, so a firing alert shows only in the Prometheus and Alertmanager UIs.
+- **Persistent storage** for metrics and logs, and a Grafana admin password from a Secret.
+
+### Reproducing this phase
+
+1. `./create-all.sh`, then `./post-create.sh`. The monitoring, Loki, Alloy and SLO Applications deploy by themselves with the rest of the add-ons.
+2. Check them: `kubectl -n argocd get apps` (all `Synced` and `Healthy`) and `kubectl -n monitoring get pods`.
+3. `./scripts/open-ui.sh` opens Grafana (http://localhost:3001), Prometheus (9090), Alertmanager (9093) and ArgoCD (https://localhost:8080) and prints their logins. In Grafana, open **Explore**, pick **Loki** and run `{namespace="dev"}`.
+4. `./scripts/test-slo-rules.sh` runs the alert unit tests and should end with `promtool tests passed`.
 
 ## Author
  

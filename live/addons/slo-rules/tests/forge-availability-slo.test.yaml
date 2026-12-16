@@ -1,0 +1,62 @@
+# Unit tests for forge-availability-slo. Run with ./scripts/test-slo-rules.sh
+rule_files:
+  - rules.json
+evaluation_interval: 30s
+
+tests:
+  # 1) Healthy for 30m, then prod/sample-api is fully unavailable.
+  - interval: 30s
+    input_series:
+      - series: 'kube_deployment_spec_replicas{namespace="prod", deployment="sample-api"}'
+        values: '3x240'
+      - series: 'kube_deployment_status_replicas_available{namespace="prod", deployment="sample-api"}'
+        values: '3x60 0x180'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: ForgeAvailabilityFastBurn
+        exp_alerts: []
+      - eval_time: 90m
+        alertname: ForgeAvailabilityFastBurn
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              namespace: prod
+              deployment: sample-api
+            exp_annotations:
+              summary: "sample-api in prod is burning its availability error budget fast"
+              description: "Unavailable 100% of the last hour against a 1% budget (99% SLO). At this rate the monthly budget is gone in about 2 days."
+      # Guard: only ~90m of data exists, slow burn needs ~5h before it may fire.
+      - eval_time: 90m
+        alertname: ForgeAvailabilitySlowBurn
+        exp_alerts: []
+
+  # 2) Cold start: down for the first 15m of the service's life. No false alert.
+  - interval: 30s
+    input_series:
+      - series: 'kube_deployment_spec_replicas{namespace="prod", deployment="sample-api"}'
+        values: '3x240'
+      - series: 'kube_deployment_status_replicas_available{namespace="prod", deployment="sample-api"}'
+        values: '0x40 3x200'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: ForgeAvailabilityFastBurn
+        exp_alerts: []
+
+  # 3) Healthy for 1h, then down for 7h: the slow burn must fire.
+  - interval: 30s
+    input_series:
+      - series: 'kube_deployment_spec_replicas{namespace="prod", deployment="sample-api"}'
+        values: '3x1000'
+      - series: 'kube_deployment_status_replicas_available{namespace="prod", deployment="sample-api"}'
+        values: '3x120 0x880'
+    alert_rule_test:
+      - eval_time: 8h
+        alertname: ForgeAvailabilitySlowBurn
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              namespace: prod
+              deployment: sample-api
+            exp_annotations:
+              summary: "sample-api in prod is steadily eating its availability error budget"
+              description: "Unavailable 100% of the last 6 hours against a 1% budget (99% SLO)."
